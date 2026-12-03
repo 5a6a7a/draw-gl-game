@@ -37,9 +37,10 @@
   #bonus.bad { color: var(--marker); }
   @keyframes pop { 0% { opacity: 0; transform: translate(-50%, 10px) scale(.8); } 20% { opacity: 1; transform: translate(-50%, 0) scale(1.1); } 100% { opacity: 0; transform: translate(-50%, -26px) scale(1); } }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
-  #clear { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 2; font: 700 16px "Fredoka", system-ui, sans-serif;
+  #clear, #mute { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 2; font: 700 16px "Fredoka", system-ui, sans-serif;
     background: transparent; color: var(--ink); border: 2px solid var(--ink); border-radius: 999px; padding: 10px 18px; }
-  #msg { position: fixed; left: 0; right: 0; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); text-align: center; font-weight: 500; opacity: .75; z-index: 1; pointer-events: none; padding: 0 90px; }
+  #mute { right: auto; left: 16px; }
+  #msg { position: fixed; left: 0; right: 0; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); text-align: center; font-weight: 500; opacity: .75; z-index: 1; pointer-events: none; padding: 0 120px; }
   #overlay { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
     background: rgba(227,238,247,.94); text-align: center; padding: 24px; }
   #overlay.hidden { display: none; }
@@ -64,6 +65,7 @@
 <div id="bonus">+4s</div>
 <div id="msg">Trace the dashed shape</div>
 <button id="clear" type="button">Clear</button>
+<button id="mute" type="button">Sound on</button>
 <div id="overlay">
   <h1 id="title">Scribble<br>Rush</h1>
   <div id="big" hidden></div>
@@ -81,7 +83,47 @@
   let W = 0, H = 0, dpr = 1;
   let state = 'menu', time = START_TIME, score = 0, solved = 0, combo = 0, best = 0;
   let target = null, strokes = [], covered = [], goodPts = 0, totalPts = 0, tol = 20, flash = 0, flashColor = '';
-  let last = 0, drawing = false;
+  let last = 0, drawing = false, bubbles = [], lastSec = 99;
+
+  // ---- Sound (Web Audio, no files needed) ----
+  let ac = null, muted = false, lastDot = 0;
+  function audio() {
+    if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (ac && ac.state === 'suspended') ac.resume();
+    return ac;
+  }
+  function tone(type, f0, f1, dur, vol, delay = 0) {
+    if (!ac || muted) return;
+    const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+  }
+  function noise(dur, vol, freq, delay = 0) {
+    if (!ac || muted) return;
+    const len = Math.floor(ac.sampleRate * dur), buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    src.buffer = buf; f.type = 'bandpass'; f.frequency.value = freq; g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(ac.destination); src.start(ac.currentTime + delay);
+  }
+  // each new dot plays a note: climbs a pentatonic scale and gets louder as you finish the shape
+  const PENT = [0, 2, 4, 7, 9];
+  function dotSound(fresh) {
+    if (!fresh || !ac) return;
+    const now = performance.now(); if (now - lastDot < 35) return; lastDot = now;
+    const cov = covered.filter(Boolean).length / N;
+    const step = Math.min(14, Math.floor(cov * 15));
+    const f = 262 * Math.pow(2, (PENT[step % 5] + 12 * Math.floor(step / 5)) / 12);
+    tone('triangle', f, f, 0.12, 0.05 + 0.3 * cov);
+  }
+  const bloop = () => tone('sine', 250, 650, 0.2, 0.3);
+  const popSound = () => { noise(0.09, 0.5, 2200); tone('sine', 1000, 300, 0.1, 0.35); tone('sine', 1500, 700, 0.06, 0.15, 0.03); };
+  const buzz = () => tone('sawtooth', 160, 80, 0.25, 0.18);
+  const loseSound = () => { tone('triangle', 440, 220, 0.5, 0.3); tone('triangle', 330, 150, 0.6, 0.3, 0.25); };
+
 
   try { best = +localStorage.getItem('scribble-best') || 0; } catch (e) {}
   bestEl.textContent = 'Best ' + best;
@@ -148,23 +190,24 @@
   function addPoint(p) {
     const stroke = strokes[strokes.length - 1];
     stroke.push(p);
-    let near = Infinity;
+    let near = Infinity, fresh = 0;
     for (let i = 0; i < N; i++) {
       const d = Math.hypot(target.samples[i][0] - p[0], target.samples[i][1] - p[1]);
-      if (d < tol) covered[i] = true;
+      if (d < tol) { if (!covered[i]) fresh++; covered[i] = true; }
       if (d < near) near = d;
     }
     totalPts++; if (near < tol * 1.25) goodPts++;
+    return fresh;
   }
   cv.addEventListener('pointerdown', e => {
     if (state !== 'play') return;
     drawing = true; cv.setPointerCapture(e.pointerId);
-    strokes.push([]); addPoint(pos(e));
+    audio(); strokes.push([]); dotSound(addPoint(pos(e)));
   });
   cv.addEventListener('pointermove', e => {
     if (!drawing || state !== 'play') return;
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-    (evs.length ? evs : [e]).forEach(ev => addPoint(pos(ev)));
+    let f = 0; (evs.length ? evs : [e]).forEach(ev => { f += addPoint(pos(ev)); }); dotSound(f);
   });
   const end = () => { if (!drawing) return; drawing = false; if (state === 'play') judge(); };
   cv.addEventListener('pointerup', end);
@@ -183,10 +226,12 @@
       showBonus('+' + bonus.toFixed(1) + 's', false);
       flash = 1; flashColor = '31,157,107';
       try { navigator.vibrate && navigator.vibrate(25); } catch (e) {}
+      bubbles.push({ outline: target.outline, samples: target.samples, age: 0, popped: false });
+      bloop();
       newTarget();
     } else {
       combo = 0; time = Math.max(0, time - 2);
-      showBonus('Too messy  -2s', true);
+      showBonus('Too messy  -2s', true); buzz();
       flash = 1; flashColor = '242,72,59';
       resetStrokes();
     }
@@ -213,9 +258,34 @@
     if (close) ctx.closePath();
   }
 
+  function drawBubbles() {
+    for (const b of bubbles) {
+      let cx = 0, cy = 0;
+      for (const q of b.outline) { cx += q[0]; cy += q[1]; }
+      cx /= b.outline.length; cy /= b.outline.length;
+      if (b.age < 0.2) { // inflate like a bubble
+        const k = b.age / 0.2, sc = 1 + k * 0.25;
+        ctx.save(); ctx.translate(cx, cy); ctx.scale(sc, sc); ctx.translate(-cx, -cy);
+        path(b.outline, true);
+        ctx.fillStyle = 'rgba(90,175,255,0.28)'; ctx.fill();
+        ctx.strokeStyle = '#1f9d6b'; ctx.lineWidth = 5; ctx.stroke();
+        ctx.restore();
+      } else { // pop: droplets fly outward
+        const k = Math.min(1, (b.age - 0.2) / 0.3);
+        for (let i = 0; i < N; i += 5) {
+          const q = b.samples[i], dx = q[0] - cx, dy = q[1] - cy, L = Math.hypot(dx, dy) || 1;
+          const m = 1.25 + k * 0.25;
+          ctx.fillStyle = 'rgba(90,175,255,' + (0.8 * (1 - k)) + ')';
+          ctx.beginPath(); ctx.arc(cx + dx * m + dx / L * k * 20, cy + dy * m + dy / L * k * 20, 7 * (1 - k) + 1, 0, 7); ctx.fill();
+        }
+      }
+    }
+  }
+
   function render() {
     ctx.clearRect(0, 0, W, H);
     if (flash > 0) { ctx.fillStyle = `rgba(${flashColor},${flash * 0.25})`; ctx.fillRect(0, 0, W, H); }
+    drawBubbles();
     if (!target || state === 'menu') return;
     ctx.lineJoin = 'round'; ctx.lineCap = 'round';
     ctx.setLineDash([10, 10]); ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(34,48,92,.55)';
@@ -239,6 +309,9 @@
       if (time <= 0) { time = 0; gameOver(); }
     }
     if (flash > 0) flash = Math.max(0, flash - dt * 2.5);
+    for (const b of bubbles) { b.age += dt; if (!b.popped && b.age >= 0.2) { b.popped = true; popSound(); } }
+    bubbles = bubbles.filter(b => b.age < 0.55);
+    if (state === 'play' && time < 5) { const sec = Math.ceil(time); if (sec !== lastSec) { lastSec = sec; tone('square', 880, 880, 0.06, 0.06); } } else lastSec = 99;
     timeEl.textContent = time.toFixed(1);
     const low = time < 5;
     timeEl.classList.toggle('low', low); fillEl.classList.toggle('low', low);
@@ -250,10 +323,10 @@
   // ---- Flow ----
   function startGame() {
     state = 'play'; time = START_TIME; score = 0; solved = 0; combo = 0; scoreEl.textContent = 0;
-    overlay.classList.add('hidden'); resize(); newTarget();
+    audio(); bubbles = []; overlay.classList.add('hidden'); resize(); newTarget();
   }
   function gameOver() {
-    state = 'over'; drawing = false;
+    state = 'over'; drawing = false; loseSound();
     const isBest = score > best;
     if (isBest) { best = score; try { localStorage.setItem('scribble-best', best); } catch (e) {} }
     bestEl.textContent = 'Best ' + best;
@@ -263,6 +336,7 @@
     $('go').textContent = 'Play again';
     overlay.classList.remove('hidden');
   }
+  $('mute').addEventListener('click', e => { muted = !muted; e.target.textContent = muted ? 'Sound off' : 'Sound on'; });
   $('go').addEventListener('click', startGame);
   resize(); requestAnimationFrame(tick);
 })();
